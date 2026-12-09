@@ -1,14 +1,13 @@
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.events.schemas import OrderCreated
 from app.infrastructure.database import get_db_session
-from app.infrastructure.kafka import KafkaEventPublisher
-from app.infrastructure.models import OrderModel
+from app.infrastructure.models import OrderModel, OutboxEventModel
 
 from .schemas import CreateOrderRequest, OrderResponse
 
@@ -17,39 +16,40 @@ router = APIRouter()
 ORDERS_EVENTS_TOPIC = "orders.events"
 
 
-def get_event_publisher(request: Request) -> KafkaEventPublisher:
-    return request.app.state.event_publisher
-
-
 @router.post("/orders", response_model=OrderResponse)
 async def create_order(
     request: CreateOrderRequest,
     session: AsyncSession = Depends(get_db_session),
-    publisher: KafkaEventPublisher = Depends(get_event_publisher),
 ) -> OrderResponse:
+    order_id = uuid4()
     order = OrderModel(
-        id=uuid4(),
+        id=order_id,
         customer_id=request.customer_id,
         total_amount=request.total_amount,
         currency=request.currency,
     )
 
-    session.add(order)
-    await session.commit()
-    await session.refresh(order)
-
     event = OrderCreated(
         event_id=uuid4(),
         occurred_at=datetime.now(timezone.utc),
-        order_id=order.id,
-        customer_id=order.customer_id,
-        total_amount=order.total_amount,
-        currency=order.currency,
+        order_id=order_id,
+        customer_id=request.customer_id,
+        total_amount=request.total_amount,
+        currency=request.currency,
     )
-    await publisher.publish(
-        ORDERS_EVENTS_TOPIC,
-        event.model_dump_json().encode("utf-8"),
+    outbox_event = OutboxEventModel(
+        id=uuid4(),
+        topic=ORDERS_EVENTS_TOPIC,
+        payload=event.model_dump_json(),
     )
+
+    # Order row and outbox row land in the same transaction: either both are
+    # committed, or neither is — the order is never persisted without a durable
+    # record that OrderCreated still needs to reach Kafka (see OutboxPublisher).
+    session.add(order)
+    session.add(outbox_event)
+    await session.commit()
+    await session.refresh(order)
 
     return OrderResponse(
         id=order.id,

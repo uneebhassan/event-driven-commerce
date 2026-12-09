@@ -5,27 +5,21 @@ from uuid import UUID, uuid4
 
 from app.consumers.order_created_consumer import handle_order_created
 from app.events.schemas import OrderCreated
-from app.infrastructure.models import PaymentModel
+from app.infrastructure.models import OutboxEventModel, PaymentModel
 from app.infrastructure.payment_gateway import PaymentResult, SimulatedPaymentGateway
-
-
-class FakePublisher:
-    def __init__(self) -> None:
-        self.sent: list[tuple[str, bytes, dict]] = []
-
-    async def publish(self, topic: str, key: bytes, value: bytes) -> None:
-        self.sent.append((topic, key, json.loads(value)))
 
 
 class FakeRepository:
     def __init__(self) -> None:
         self.rows: dict[UUID, PaymentModel] = {}
+        self.outbox: list[OutboxEventModel] = []
 
     async def get_by_order_id(self, order_id: UUID) -> PaymentModel | None:
         return self.rows.get(order_id)
 
-    async def add(self, payment: PaymentModel) -> None:
+    async def add(self, payment: PaymentModel, outbox_event: OutboxEventModel) -> None:
         self.rows[payment.order_id] = payment
+        self.outbox.append(outbox_event)
 
 
 class CountingGateway(SimulatedPaymentGateway):
@@ -50,16 +44,14 @@ def make_event(amount: str) -> OrderCreated:
 
 
 async def test_payment_succeeds_within_limit_and_is_saved():
-    publisher, repo = FakePublisher(), FakeRepository()
+    repo = FakeRepository()
     event = make_event("49.99")
 
-    await handle_order_created(
-        event, SimulatedPaymentGateway(1000), publisher, repo, "payments.events"
-    )
+    await handle_order_created(event, SimulatedPaymentGateway(1000), repo, "payments.events")
 
-    topic, key, body = publisher.sent[0]
-    assert topic == "payments.events"
-    assert key == str(event.order_id).encode()
+    outbox_event = repo.outbox[0]
+    body = json.loads(outbox_event.payload)
+    assert outbox_event.topic == "payments.events"
     assert body["event_type"] == "PaymentSucceeded"
     saved = repo.rows[event.order_id]
     assert saved.status == "succeeded"
@@ -68,14 +60,12 @@ async def test_payment_succeeds_within_limit_and_is_saved():
 
 
 async def test_payment_fails_above_limit_and_is_saved():
-    publisher, repo = FakePublisher(), FakeRepository()
+    repo = FakeRepository()
     event = make_event("5000")
 
-    await handle_order_created(
-        event, SimulatedPaymentGateway(1000), publisher, repo, "payments.events"
-    )
+    await handle_order_created(event, SimulatedPaymentGateway(1000), repo, "payments.events")
 
-    _, _, body = publisher.sent[0]
+    body = json.loads(repo.outbox[0].payload)
     assert body["event_type"] == "PaymentFailed"
     assert body["reason"] == "amount_exceeds_limit"
     saved = repo.rows[event.order_id]
@@ -84,13 +74,13 @@ async def test_payment_fails_above_limit_and_is_saved():
 
 
 async def test_redelivered_order_is_not_charged_twice():
-    publisher, repo = FakePublisher(), FakeRepository()
+    repo = FakeRepository()
     gateway = CountingGateway(1000)
     event = make_event("49.99")
 
-    await handle_order_created(event, gateway, publisher, repo, "payments.events")
-    await handle_order_created(event, gateway, publisher, repo, "payments.events")
+    await handle_order_created(event, gateway, repo, "payments.events")
+    await handle_order_created(event, gateway, repo, "payments.events")
 
     assert gateway.charges == 1
     assert len(repo.rows) == 1
-    assert publisher.sent[0][2]["payment_id"] == publisher.sent[1][2]["payment_id"]
+    assert len(repo.outbox) == 1

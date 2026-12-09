@@ -3,7 +3,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.infrastructure.models import PaymentModel
+from app.infrastructure.models import OutboxEventModel, PaymentModel
 
 
 class PaymentRepository:
@@ -18,7 +18,10 @@ class PaymentRepository:
             )
             return result.scalar_one_or_none()
 
-    async def add(self, payment: PaymentModel) -> None:
+    async def add(self, payment: PaymentModel, outbox_event: OutboxEventModel) -> None:
+        # Same transaction: a payment is never persisted without a durable record
+        # that its outcome event still needs to reach Kafka (see OutboxPublisher).
         async with self._session_factory() as session:
             session.add(payment)
+            session.add(outbox_event)
             await session.commit()

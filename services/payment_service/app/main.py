@@ -7,6 +7,7 @@ from app.config import settings
 from app.consumers.order_created_consumer import OrderCreatedConsumer
 from app.infrastructure.database import SessionLocal, engine
 from app.infrastructure.kafka import KafkaEventPublisher, ensure_topics
+from app.infrastructure.outbox import OutboxPublisher
 from app.infrastructure.payment_gateway import SimulatedPaymentGateway
 from app.infrastructure.repository import PaymentRepository
 
@@ -21,6 +22,9 @@ async def lifespan(app: FastAPI):
     publisher = KafkaEventPublisher(servers)
     await publisher.start()
 
+    outbox = OutboxPublisher(publisher)
+    await outbox.start()
+
     repository = PaymentRepository(SessionLocal)
     app.state.repository = repository
 
@@ -30,7 +34,6 @@ async def lifespan(app: FastAPI):
         group_id=settings.consumer_group,
         payments_topic=settings.payments_topic,
         gateway=SimulatedPaymentGateway(settings.payment_failure_threshold),
-        publisher=publisher,
         repository=repository,
     )
     await consumer.start()
@@ -39,6 +42,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         await consumer.stop()
+        await outbox.stop()
         await publisher.stop()
         await engine.dispose()
 

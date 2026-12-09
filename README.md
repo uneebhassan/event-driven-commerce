@@ -15,29 +15,34 @@ A microservices-based e-commerce platform built around event-driven architecture
     postgres (orders)              postgres (payments)
 ```
 
-1. A client calls `POST /orders` on **order-service**. The order is written to Postgres, then an `OrderCreated` event is published to the `orders.events` Kafka topic.
-2. **payment-service** consumes `orders.events`, "charges" the order through a simulated payment gateway, persists the result to its own Postgres table, and publishes either `PaymentSucceeded` or `PaymentFailed` to `payments.events`.
-3. Processing is idempotent: each `order_id` can only have one payment row, so a redelivered/duplicate `OrderCreated` event is not charged twice.
+1. A client calls `POST /orders` on **order-service**. In one transaction, it writes the order to Postgres *and* writes an `OrderCreated` payload to its own `order_outbox_events` table — the request never touches Kafka directly, so it can't fail or hang because Kafka is slow or unreachable. A background task (`OutboxPublisher`) drains that table and publishes to `orders.events`, retrying every second until each row is confirmed sent.
+2. **payment-service** consumes `orders.events`, "charges" the order through a simulated payment gateway, and — again in one transaction — writes the `payments` row *and* a `PaymentSucceeded`/`PaymentFailed` payload to its own `payment_outbox_events` table. Its own `OutboxPublisher` drains that to `payments.events` the same way.
+3. Processing is idempotent: each `order_id` can only have one payment row, so a redelivered/duplicate `OrderCreated` event is not charged twice, and (since the outbox row is only ever written once, at charge time) not re-queued for publishing twice either.
 4. The **frontend** doesn't sit in that pipeline — it's a plain browser client that calls `order-service`'s and `payment-service`'s HTTP APIs directly (`POST /orders`, `GET /orders`, `GET /payments/{order_id}`) and polls for the payment outcome, since there is no push channel out to a browser.
 
-Each service owns its own database and schema — there is no shared database or synchronous service-to-service call.
+This outbox step exists because of a real bug: the first version of both services published to Kafka directly inside the request/consumer path, after already committing to Postgres. If that publish call failed — e.g. the one time this project's own Kafka container logged `Topic payments.events not found in cluster metadata` while still warming up — the order (or payment) was already committed, but the event that was supposed to carry it forward was gone for good: a client-visible `POST /orders` that creates a row no one downstream ever learns about, stuck in `status: "pending"` forever. The outbox pattern makes "commit the row" and "the event will eventually be published" a single atomic DB transaction, so a slow/unreachable Kafka only delays delivery — it never loses it.
+
+Each service owns its own Postgres *schema* for its own tables — but see the caveat below; today they're both pointed at the same database instance.
+
+> **Known gap:** `docker-compose.yml` currently points order-service and payment-service at the same `POSTGRES_DB` on the same Postgres container — they don't actually have separate databases, just separate tables (and separate Alembic version tables, `alembic_version` vs `alembic_version_payment`, so their migration histories don't collide). This is harmless as long as every table name stays unique across both services, which is exactly what bit us once already: both services' initial outbox migration tried to create a table literally named `outbox_events`, and the second one to start failed with `DuplicateTableError` until they were renamed to `order_outbox_events` / `payment_outbox_events`. Giving each service a real, separate database (two `POSTGRES_DB`s, or two Postgres containers) would remove this whole class of risk — not done here, so stay alert to table-name collisions if you add more tables.
 
 ## Services
 
 ### order-service (`services/order_service`)
 
-- `POST /orders` — creates an order (`customer_id`, `total_amount`, `currency`) and publishes `OrderCreated` to `orders.events`.
+- `POST /orders` — creates an order (`customer_id`, `total_amount`, `currency`) and, in the same transaction, queues `OrderCreated` in its outbox for publishing to `orders.events` (see Architecture above).
 - `GET /orders` — lists the 50 most recently created orders.
 - `GET /orders/{order_id}` — fetches a single order (404 if unknown).
 - `GET /health` — liveness check.
-- Storage: `orders` and `order_items` tables (Postgres, via SQLAlchemy async + Alembic).
+- Storage: `orders`, `order_items`, and `order_outbox_events` tables (Postgres, via SQLAlchemy async + Alembic).
 
 ### payment-service (`services/payment_service`)
 
 - Background Kafka consumer on `orders.events` (consumer group `payment-service`). For each `OrderCreated` event it calls a `SimulatedPaymentGateway`, which approves any amount up to `PAYMENT_FAILURE_THRESHOLD` (default `1000.0`) and declines anything above it.
-- Persists the outcome to the `payments` table (one row per `order_id`) and publishes `PaymentSucceeded` or `PaymentFailed` to `payments.events`.
+- Persists the outcome to the `payments` table (one row per `order_id`) and, in the same transaction, queues `PaymentSucceeded`/`PaymentFailed` in its outbox for publishing to `payments.events`. The Kafka offset for the consumed message is committed right after — that step is now pure DB, so it can't be stranded by a Kafka hiccup.
 - `GET /payments/{order_id}` — fetches the payment row for an order (404 until payment-service has processed it).
 - `GET /health` — reports `ok`/`degraded` based on whether the consumer loop is still running.
+- Storage: `payments` and `payment_outbox_events` tables.
 
 ### frontend (`services/frontend`)
 
@@ -73,16 +78,16 @@ services/
       api/             # HTTP routes + request/response schemas
       domain/          # domain model (Order)
       events/          # event (Pydantic) schemas
-      infrastructure/  # db session, ORM models, Kafka producer
+      infrastructure/  # db session, ORM models, Kafka producer, outbox publisher
       config.py        # pydantic-settings, reads the repo-root .env
-      main.py          # FastAPI app + lifespan (topic bootstrap, producer lifecycle)
+      main.py          # FastAPI app + lifespan (topic bootstrap, producer + outbox lifecycle)
     tests/             # (empty so far)
   payment_service/    # FastAPI app (health + payment lookup) + background Kafka consumer
     app/
       api/             # GET /payments/{order_id} route + response schema
       consumers/       # OrderCreated handler + consumer loop
       events/          # event (Pydantic) schemas
-      infrastructure/  # db session, ORM models, Kafka producer, simulated gateway
+      infrastructure/  # db session, ORM models, Kafka producer, outbox publisher, simulated gateway
       config.py
       main.py
     tests/
@@ -140,7 +145,9 @@ Each service ships its own `requirements.txt`; install a service's dependencies 
 
 ```
 pip install -r services/payment_service/requirements.txt -r requirements.txt
-pytest services/payment_service
+cd services/payment_service && pytest
 ```
+
+Run from inside the service directory, not the repo root — the tests import `app.*` as a top-level package, which only resolves with the service directory as the working directory (there's no `conftest.py`/`pyproject.toml` wiring `sys.path` for a repo-root invocation).
 
 `make test` is not wired up yet (it just prints a placeholder) — run `pytest` directly against the service you're working on. Only payment-service has tests so far, covering the `OrderCreated` handler (successful charge, declined charge, and idempotent redelivery).

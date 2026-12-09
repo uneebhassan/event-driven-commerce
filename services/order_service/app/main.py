@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.infrastructure.kafka import KafkaEventPublisher, ensure_topics
+from app.infrastructure.outbox import OutboxPublisher
 
 from .api.routes import ORDERS_EVENTS_TOPIC, router
 
@@ -14,10 +15,14 @@ async def lifespan(app: FastAPI):
     await ensure_topics(settings.kafka_bootstrap_servers, [ORDERS_EVENTS_TOPIC])
     publisher = KafkaEventPublisher(settings.kafka_bootstrap_servers)
     await publisher.start()
-    app.state.event_publisher = publisher
+
+    outbox = OutboxPublisher(publisher)
+    await outbox.start()
+
     try:
         yield
     finally:
+        await outbox.stop()
         await publisher.stop()
 
 

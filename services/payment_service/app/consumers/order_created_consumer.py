@@ -8,8 +8,7 @@ from aiokafka import AIOKafkaConsumer
 from pydantic import ValidationError
 
 from app.events.schemas import OrderCreated, PaymentFailed, PaymentSucceeded
-from app.infrastructure.kafka import KafkaEventPublisher
-from app.infrastructure.models import PaymentModel
+from app.infrastructure.models import OutboxEventModel, PaymentModel
 from app.infrastructure.payment_gateway import SimulatedPaymentGateway
 from app.infrastructure.repository import PaymentRepository
 
@@ -19,23 +18,25 @@ logger = logging.getLogger(__name__)
 async def handle_order_created(
     event: OrderCreated,
     gateway: SimulatedPaymentGateway,
-    publisher: KafkaEventPublisher,
     repository: PaymentRepository,
     payments_topic: str,
 ) -> None:
-    payment = await repository.get_by_order_id(event.order_id)
-    if payment is None:
-        result = await gateway.charge(event.total_amount, event.currency)
-        payment = PaymentModel(
-            id=uuid4(),
-            order_id=event.order_id,
-            customer_id=event.customer_id,
-            amount=event.total_amount,
-            currency=event.currency,
-            status="succeeded" if result.success else "failed",
-            failure_reason=result.reason,
-        )
-        await repository.add(payment)
+    existing = await repository.get_by_order_id(event.order_id)
+    if existing is not None:
+        # Already charged (and its outcome already queued in the outbox) on an
+        # earlier delivery of this event — nothing left to do.
+        return
+
+    result = await gateway.charge(event.total_amount, event.currency)
+    payment = PaymentModel(
+        id=uuid4(),
+        order_id=event.order_id,
+        customer_id=event.customer_id,
+        amount=event.total_amount,
+        currency=event.currency,
+        status="succeeded" if result.success else "failed",
+        failure_reason=result.reason,
+    )
 
     common = dict(
         event_id=uuid4(),
@@ -51,11 +52,18 @@ async def handle_order_created(
     else:
         outcome = PaymentFailed(**common, reason=payment.failure_reason or "unknown")
 
-    await publisher.publish(
-        payments_topic,
-        key=str(payment.order_id).encode("utf-8"),
-        value=outcome.model_dump_json().encode("utf-8"),
+    outbox_event = OutboxEventModel(
+        id=uuid4(),
+        topic=payments_topic,
+        payload=outcome.model_dump_json(),
     )
+
+    # Payment row and outbox row land in the same transaction: either both are
+    # committed, or neither is — charging an order never happens without a durable
+    # record that its outcome still needs to reach Kafka (see OutboxPublisher). The
+    # Kafka offset is committed right after, since this step is now pure DB and can't
+    # strand a message on a transient broker hiccup.
+    await repository.add(payment, outbox_event)
 
 
 class OrderCreatedConsumer:
@@ -67,13 +75,11 @@ class OrderCreatedConsumer:
         group_id: str,
         payments_topic: str,
         gateway: SimulatedPaymentGateway,
-        publisher: KafkaEventPublisher,
         repository: PaymentRepository,
     ) -> None:
         self.payments_topic = payments_topic
         self.repository = repository
         self.gateway = gateway
-        self.publisher = publisher
         self.consumer = AIOKafkaConsumer(
             topic,
             bootstrap_servers=bootstrap_servers,
@@ -109,7 +115,7 @@ class OrderCreatedConsumer:
                     continue
                 event = OrderCreated.model_validate(body)
                 await handle_order_created(
-                    event, self.gateway, self.publisher, self.repository, self.payments_topic
+                    event, self.gateway, self.repository, self.payments_topic
                 )
                 await self.consumer.commit()
             except (json.JSONDecodeError, ValidationError):

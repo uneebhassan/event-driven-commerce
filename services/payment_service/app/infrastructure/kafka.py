@@ -29,5 +29,5 @@ class KafkaEventPublisher:
     async def stop(self) -> None:
         await self.producer.stop()
 
-    async def publish(self, topic: str, key: bytes, value: bytes) -> None:
+    async def publish(self, topic: str, value: bytes, key: bytes | None = None) -> None:
         await self.producer.send_and_wait(topic, value, key=key)

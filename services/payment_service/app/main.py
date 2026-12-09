@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.consumers.order_created_consumer import OrderCreatedConsumer
@@ -8,6 +9,8 @@ from app.infrastructure.database import SessionLocal, engine
 from app.infrastructure.kafka import KafkaEventPublisher, ensure_topics
 from app.infrastructure.payment_gateway import SimulatedPaymentGateway
 from app.infrastructure.repository import PaymentRepository
+
+from .api.routes import router
 
 
 @asynccontextmanager
@@ -18,6 +21,9 @@ async def lifespan(app: FastAPI):
     publisher = KafkaEventPublisher(servers)
     await publisher.start()
 
+    repository = PaymentRepository(SessionLocal)
+    app.state.repository = repository
+
     consumer = OrderCreatedConsumer(
         bootstrap_servers=servers,
         topic=settings.orders_topic,
@@ -25,7 +31,7 @@ async def lifespan(app: FastAPI):
         payments_topic=settings.payments_topic,
         gateway=SimulatedPaymentGateway(settings.payment_failure_threshold),
         publisher=publisher,
-        repository=PaymentRepository(SessionLocal),
+        repository=repository,
     )
     await consumer.start()
     app.state.consumer = consumer
@@ -42,6 +48,15 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(router)
 
 
 @app.get("/health")

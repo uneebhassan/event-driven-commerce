@@ -1,7 +1,8 @@
 from datetime import datetime, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.events.schemas import OrderCreated
@@ -55,4 +56,27 @@ async def create_order(
         customer_id=order.customer_id,
         total_amount=order.total_amount,
         currency=order.currency,
+        status=order.status,
+        created_at=order.created_at,
     )
+
+
+@router.get("/orders", response_model=list[OrderResponse])
+async def list_orders(
+    session: AsyncSession = Depends(get_db_session),
+) -> list[OrderModel]:
+    result = await session.execute(
+        select(OrderModel).order_by(OrderModel.created_at.desc()).limit(50)
+    )
+    return list(result.scalars().all())
+
+
+@router.get("/orders/{order_id}", response_model=OrderResponse)
+async def get_order(
+    order_id: UUID,
+    session: AsyncSession = Depends(get_db_session),
+) -> OrderModel:
+    order = await session.get(OrderModel, order_id)
+    if order is None:
+        raise HTTPException(status_code=404, detail="order not found")
+    return order

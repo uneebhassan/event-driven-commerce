@@ -57,6 +57,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       KAFKA_BOOTSTRAP_OVERRIDE: kafka:29092
+      FRONTEND_ORIGINS: http://localhost:${FRONTEND_PORT:-5173}
     depends_on:
       postgres:
         condition: service_healthy
@@ -76,11 +77,25 @@ services:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       KAFKA_BOOTSTRAP_OVERRIDE: kafka:29092
+      FRONTEND_ORIGINS: http://localhost:${FRONTEND_PORT:-5173}
     depends_on:
       postgres:
         condition: service_healthy
       kafka:
         condition: service_healthy
+
+  frontend:
+    build: ./services/frontend
+    container_name: commerce-frontend
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_PORT:-5173}:5173"
+    environment:
+      VITE_ORDER_SERVICE_URL: http://localhost:${ORDER_SERVICE_PORT:-8000}
+      VITE_PAYMENT_SERVICE_URL: http://localhost:${PAYMENT_SERVICE_PORT:-8001}
+    depends_on:
+      - order-service
+      - payment-service
 
   kafka-ui:
     image: provectuslabs/kafka-ui:latest

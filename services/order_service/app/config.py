@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     kafka_port: int = 9092
     kafka_bootstrap_override: str | None = None
 
+    frontend_origins: str = "http://localhost:5173"
+
     @property
     def database_url(self) -> str:
         return (
@@ -31,6 +33,10 @@ class Settings(BaseSettings):
     @property
     def kafka_bootstrap_servers(self) -> str:
         return self.kafka_bootstrap_override or f"{self.kafka_advertised_host}:{self.kafka_port}"
+
+    @property
+    def cors_origins(self) -> list[str]:
+        return [origin.strip() for origin in self.frontend_origins.split(",") if origin.strip()]
 
 
 settings = Settings()
